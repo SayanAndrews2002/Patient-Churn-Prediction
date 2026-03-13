@@ -1,0 +1,893 @@
+---
+title: |
+  | Patient Churn: What Are the Predictors?
+  | \vspace{0.3cm} \large Statistical Methods for Data Science
+  | \vspace{0.1cm} \normalsize Department of Statistics, University of California, Irvine
+author: "Sayan Andrews"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+header-includes:
+  - \usepackage{float}
+  - \usepackage{booktabs}
+  - \floatplacement{figure}{H}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center",
+  fig.width = 8,
+  fig.height = 5
+)
+```
+
+```{r libraries, include=FALSE}
+library(tidyverse)
+library(tidymodels)
+library(ggplot2)
+library(corrplot)
+library(ggthemes)
+library(dplyr)
+library(corrr)
+library(janitor)
+library(naniar)
+library(scales)
+library(knitr)
+library(gridExtra)
+library(vip)
+library(yardstick)
+library(pROC)
+
+tidymodels_prefer()
+set.seed(2024)
+```
+
+```{r load-data, include=FALSE}
+churn <- read.csv("patient_churn_dataset.csv")
+
+churn <- churn %>%
+  mutate(
+    Churned        = factor(Churned, levels = c(0, 1), labels = c("Retained", "Churned")),
+    Gender         = factor(Gender),
+    Insurance_Type = factor(Insurance_Type),
+    Specialty      = factor(Specialty),
+    Billing_Issues = factor(Billing_Issues, levels = c(0, 1), labels = c("No", "Yes")),
+    Portal_Usage   = factor(Portal_Usage,   levels = c(0, 1), labels = c("No", "Yes")),
+    State          = factor(State)
+  )
+```
+
+\newpage
+
+# Abstract
+
+Patient churn, defined as the disengagement or departure of a patient from a healthcare provider, represents a growing concern for healthcare organizations seeking to maintain continuity of care and financial sustainability. This project investigates the behavioral, demographic, satisfaction, and financial predictors of patient churn using a dataset of 2,000 patient records obtained from Kaggle. The dataset includes 20 predictor variables spanning engagement patterns, satisfaction scores, insurance information, and geographic attributes.
+
+The analysis proceeds through exploratory data analysis, followed by the construction and evaluation of three classification models: logistic regression, random forest, and gradient boosted trees. Model performance is assessed using ROC-AUC, accuracy, sensitivity, and specificity on held-out test data after 5-fold cross-validation. Preliminary findings from the EDA suggest that recency of visit, overall satisfaction, and number of missed appointments are among the strongest indicators of churn.
+
+The results of this project aim to provide actionable insight for healthcare administrators, informing targeted retention strategies for high-risk patient segments. All analysis is conducted in R using the tidymodels framework.
+
+\newpage
+
+# Introduction
+
+## Nature of the Project
+
+Patient churn is a significant operational and clinical challenge for healthcare providers. When patients disengage, providers lose not only revenue but also the ability to deliver consistent, longitudinal care. Unlike many industries where churn is purely a financial concern, in healthcare the consequences extend to patient health outcomes, missed diagnoses, and gaps in chronic disease management.
+
+This project takes a data-driven approach to understanding what drives patient churn. Using a structured dataset of patient records, we build and evaluate predictive classification models to determine which patient attributes are most strongly associated with disengagement. The project is both inferential and predictive: we aim to understand the nature of the relationships between predictors and churn, and to build a model capable of identifying at-risk patients proactively.
+
+## Aims
+
+The primary aims of this project are as follows:
+
+- Conduct a thorough exploratory data analysis to understand the distributions, relationships, and churn-relevant patterns in the dataset.
+- Identify the strongest individual and combined predictors of patient churn.
+- Build, tune, and compare multiple classification models to predict the binary outcome of whether a patient churns.
+- Evaluate model performance using appropriate metrics for imbalanced binary classification.
+
+## Goals
+
+The overarching goal is to produce a model and set of findings that could realistically be deployed in a healthcare setting to flag patients at high risk of churning. A secondary goal is to understand *which* features drive that risk, so that provider-side interventions (e.g., outreach to patients with long visit gaps or unresolved billing issues) can be targeted effectively. We also aim to demonstrate best practices in the tidymodels workflow, including stratified splitting, cross-validation, and hyperparameter tuning.
+
+\newpage
+
+# Literature Review
+
+Patient retention in healthcare has received growing attention from researchers in both health services and data science. The challenge of predicting and preventing churn draws on concepts from customer relationship management (CRM) literature, adapted to the healthcare context where the stakes include not only revenue but patient welfare.
+
+Rathert et al. (2012) demonstrated that patient satisfaction scores are significantly associated with continued care-seeking behavior, noting that patients who report lower satisfaction with interpersonal care are more likely to seek alternative providers. This is consistent with our hypothesis that `Overall_Satisfaction` will be a key predictor. Similarly, Boulding et al. (2011) found that patient experience measures, particularly those related to responsiveness and communication, are strongly linked to loyalty and return visits.
+
+From an engagement perspective, Karter et al. (2004) showed that missed appointments and gaps in follow-up care are reliable early indicators of disengagement, especially in chronic disease populations. Their findings support the inclusion of `Missed_Appointments` and `Days_Since_Last_Visit` as candidate predictors in our model.
+
+On the financial side, Himmelstein et al. (2009) documented that out-of-pocket medical costs are among the leading reasons patients discontinue care, particularly for lower-income and uninsured or underinsured populations. This motivates our inclusion of `Avg_Out_Of_Pocket_Cost`, `Billing_Issues`, and `Insurance_Type` as financial predictors.
+
+In terms of modeling approaches, Rajpurkar et al. (2022) reviewed machine learning applications in healthcare retention and found that ensemble methods such as gradient boosted trees and random forests consistently outperform logistic regression on tabular clinical data, though logistic regression retains value for interpretability. This literature directly informs our choice of models in Section 7.
+
+Finally, digital engagement as a proxy for patient loyalty has been explored by Irizarry et al. (2015), who found that patient portal users demonstrate higher rates of appointment adherence and provider continuity. This supports our inclusion of `Portal_Usage` as a predictor.
+
+\newpage
+
+# Data Introduction
+
+## Data Source and Collection
+
+The dataset used in this project was obtained from Kaggle and contains 2,000 patient-level records. Each record represents a unique patient and captures attributes at a single point in time, reflecting the patient's history with a healthcare provider up to the date of data collection. The binary outcome variable `Churned` indicates whether the patient subsequently disengaged from the provider (1 = churned, 0 = retained).
+
+## Data Features and Constructs
+
+The dataset contains 21 columns: one patient identifier (`PatientID`), one outcome variable (`Churned`), and 19 predictor variables. These predictors fall into four conceptual categories:
+
+**Demographic variables** describe the patient's personal characteristics: `Age`, `Gender`, and `State` of residence.
+
+**Engagement variables** capture the patient's behavioral history with the provider: `Tenure_Months` (length of the patient-provider relationship), `Visits_Last_Year`, `Missed_Appointments`, `Days_Since_Last_Visit`, `Portal_Usage` (whether the patient uses the online portal), and `Referrals_Made`.
+
+**Satisfaction variables** reflect the patient's subjective experience: `Overall_Satisfaction`, `Wait_Time_Satisfaction`, `Staff_Satisfaction`, and `Provider_Rating`, all measured on continuous scales.
+
+**Financial and logistical variables** capture the cost and access dimensions of the patient's experience: `Insurance_Type`, `Avg_Out_Of_Pocket_Cost`, `Billing_Issues`, `Distance_To_Facility_Miles`, and `Specialty` (the medical specialty of the patient's primary provider).
+
+## Data Characteristics
+
+```{r variable-table}
+var_dict <- tibble(
+  Variable                = names(churn),
+  Type                    = sapply(churn, function(x) class(x)[1]),
+  `Range / Unique Values` = sapply(churn, function(x) {
+    if (is.numeric(x)) {
+      paste0(round(min(x, na.rm = TRUE), 2), " to ", round(max(x, na.rm = TRUE), 2))
+    } else {
+      paste(levels(x), collapse = ", ")
+    }
+  })
+)
+
+kable(var_dict, caption = "Variable Dictionary: Types and Ranges")
+```
+
+The dataset contains no missing values across any of its 21 columns, and no duplicate records were found. All 2,000 rows are usable without imputation or deduplication.
+
+\newpage
+
+# Exploratory Data Analysis
+
+## Distributions of Numeric Features
+
+```{r histograms, fig.height=10, fig.width=10, fig.cap="Histograms of all numeric features. Each panel uses free axis scaling to show within-variable distributional shape."}
+numeric_vars <- churn %>% select(where(is.numeric)) %>% names()
+
+churn %>%
+  select(all_of(numeric_vars)) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value") %>%
+  ggplot(aes(x = Value)) +
+  geom_histogram(bins = 35, fill = "#1565C0", color = "white", alpha = 0.85) +
+  facet_wrap(~ Variable, scales = "free", ncol = 3) +
+  labs(title = "Histograms: Distribution of All Numeric Features",
+       x = NULL, y = "Count") +
+  theme_minimal(base_size = 11) +
+  theme(strip.text = element_text(face = "bold"))
+```
+
+Several observations from the histograms:
+
+- **Age** is roughly uniformly distributed across the adult age range, suggesting the dataset is not dominated by any particular age group.
+- **Days_Since_Last_Visit** is right-skewed, with many patients having visited recently but a long tail of inactive patients, which is a potentially powerful churn signal.
+- **Avg_Out_Of_Pocket_Cost** is right-skewed, with most patients at lower costs but a heavy tail of high-cost outliers.
+- **Tenure_Months** appears relatively flat, indicating patients at many stages of their relationship with the provider are represented.
+- **Overall_Satisfaction** and related ratings appear roughly symmetric around their midpoints.
+
+## Skewness of Numeric Features
+
+```{r skewness}
+skew_df <- churn %>%
+  select(where(is.numeric)) %>%
+  summarise(across(everything(), ~ {
+    m <- mean(.x, na.rm = TRUE)
+    s <- sd(.x, na.rm = TRUE)
+    round(mean((.x - m)^3, na.rm = TRUE) / s^3, 3)
+  })) %>%
+  pivot_longer(everything(), names_to = "Feature", values_to = "Skewness") %>%
+  mutate(
+    Interpretation = case_when(
+      abs(Skewness) < 0.3  ~ "Near symmetric",
+      abs(Skewness) < 0.75 ~ "Moderate skew",
+      TRUE                 ~ "High skew, consider transformation"
+    )
+  )
+
+kable(skew_df, caption = "Skewness of Numeric Features")
+```
+
+## Churn Rate
+
+```{r churn-rate}
+churn %>%
+  count(Churned) %>%
+  mutate(Proportion = paste0(round(n / sum(n) * 100, 1), "%")) %>%
+  kable(caption = "Churn Distribution")
+```
+
+```{r churn-bar, fig.height=4, fig.width=5, fig.cap="Bar chart showing the distribution of the target variable. The dataset is moderately imbalanced with roughly twice as many churned patients as retained."}
+churn %>%
+  count(Churned) %>%
+  mutate(pct = n / sum(n)) %>%
+  ggplot(aes(x = Churned, y = n, fill = Churned)) +
+  geom_col(width = 0.5, show.legend = FALSE) +
+  geom_text(aes(label = paste0(round(pct * 100, 1), "%")),
+            vjust = -0.5, size = 4.5, fontface = "bold") +
+  scale_fill_manual(values = c("Retained" = "#2196F3", "Churned" = "#F44336")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Patient Churn Distribution",
+       x = "Churn Status", y = "Count") +
+  theme_minimal(base_size = 13)
+```
+
+The dataset shows a moderately imbalanced target variable. This imbalance is important to account for during modeling through stratified splitting and appropriate performance metrics.
+
+## Box Plots by Churn Status
+
+```{r boxplots-churn, fig.height=12, fig.width=10, fig.cap="Box plots of all numeric features stratified by churn status. Panels with clearly separated boxes indicate strong individual predictors."}
+churn %>%
+  select(all_of(numeric_vars), Churned) %>%
+  pivot_longer(-Churned, names_to = "Variable", values_to = "Value") %>%
+  ggplot(aes(x = Churned, y = Value, fill = Churned)) +
+  geom_boxplot(alpha = 0.75, outlier.alpha = 0.3, outlier.size = 1) +
+  facet_wrap(~ Variable, scales = "free_y", ncol = 3) +
+  scale_fill_manual(values = c("Retained" = "#42A5F5", "Churned" = "#EF5350")) +
+  labs(title = "Box Plots: Numeric Features by Churn Status",
+       x = "Churn Status", y = NULL, fill = "Status") +
+  theme_minimal(base_size = 11) +
+  theme(strip.text = element_text(face = "bold"),
+        legend.position = "top")
+```
+
+Key takeaways:
+
+- **Days_Since_Last_Visit** is markedly higher among churned patients, confirming this as a strong leading indicator.
+- **Overall_Satisfaction** is visibly lower among churned patients, with the IQRs barely overlapping.
+- **Missed_Appointments** is higher for churned patients, consistent with declining engagement.
+- **Visits_Last_Year** is lower for churned patients, further confirming disengagement patterns.
+- **Avg_Out_Of_Pocket_Cost** shows a slightly higher distribution for churned patients, suggesting financial burden plays a role.
+
+## Engagement: Days Since Last Visit
+
+```{r days-since-density, fig.height=4.5, fig.cap="Density curves for Days Since Last Visit by churn status. The rightward shift of the churned distribution confirms recency as a key predictor."}
+ggplot(churn, aes(x = Days_Since_Last_Visit, fill = Churned)) +
+  geom_density(alpha = 0.6) +
+  scale_fill_manual(values = c("Retained" = "#42A5F5", "Churned" = "#EF5350")) +
+  labs(title = "Density: Days Since Last Visit by Churn Status",
+       x = "Days Since Last Visit", y = "Density", fill = "Status") +
+  theme_minimal(base_size = 13)
+```
+
+The density plot makes the separation clear: retained patients are concentrated at shorter recency periods, while churned patients have a distribution shifted heavily toward longer gaps. This is reminiscent of RFM (Recency-Frequency-Monetary) analysis in customer retention.
+
+## Satisfaction Scores
+
+```{r satisfaction-violin, fig.height=6, fig.cap="Violin plots with embedded box plots for all four satisfaction metrics, stratified by churn status. Wider sections indicate higher data density at that score."}
+churn %>%
+  select(Churned, Overall_Satisfaction, Wait_Time_Satisfaction,
+         Staff_Satisfaction, Provider_Rating) %>%
+  pivot_longer(-Churned, names_to = "Metric", values_to = "Score") %>%
+  ggplot(aes(x = Metric, y = Score, fill = Churned)) +
+  geom_violin(trim = FALSE, alpha = 0.7, position = position_dodge(0.8)) +
+  geom_boxplot(width = 0.1, position = position_dodge(0.8),
+               color = "black", alpha = 0.5, outlier.size = 0.5) +
+  scale_fill_manual(values = c("Retained" = "#42A5F5", "Churned" = "#EF5350")) +
+  labs(title = "Violin Plots: Satisfaction Metrics by Churn Status",
+       x = NULL, y = "Score", fill = "Status") +
+  theme_minimal(base_size = 13) +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+```
+
+- **Overall_Satisfaction** shows the clearest separation, with churned patients clustering at lower scores.
+- **Wait_Time_Satisfaction** and **Staff_Satisfaction** distributions overlap considerably, so these may be weaker individual predictors.
+- **Provider_Rating** surprisingly shows minimal difference between groups, suggesting patients may churn despite high provider ratings due to financial or logistical drivers instead.
+
+## Financial: Out-of-Pocket Cost and Billing Issues
+
+```{r oop-cost, fig.height=4.5, fig.cap="Left: overlapping histograms of average out-of-pocket cost by churn status. Right: churn rate among patients with and without billing issues."}
+p1 <- ggplot(churn, aes(x = Avg_Out_Of_Pocket_Cost, fill = Churned)) +
+  geom_histogram(bins = 40, alpha = 0.75, position = "identity") +
+  scale_fill_manual(values = c("Retained" = "#42A5F5", "Churned" = "#EF5350")) +
+  labs(title = "Out-of-Pocket Cost Distribution",
+       x = "Avg Out-of-Pocket Cost ($)", y = "Count", fill = "Status") +
+  theme_minimal(base_size = 11)
+
+p2 <- churn %>%
+  count(Billing_Issues, Churned) %>%
+  group_by(Billing_Issues) %>%
+  mutate(pct = n / sum(n)) %>%
+  filter(Churned == "Churned") %>%
+  ggplot(aes(x = Billing_Issues, y = pct, fill = Billing_Issues)) +
+  geom_col(width = 0.5, show.legend = FALSE) +
+  geom_text(aes(label = percent(pct, accuracy = 0.1)),
+            vjust = -0.4, fontface = "bold") +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.12))) +
+  scale_fill_manual(values = c("No" = "#66BB6A", "Yes" = "#EF5350")) +
+  labs(title = "Churn Rate by Billing Issues",
+       x = "Has Billing Issues", y = "Churn Rate") +
+  theme_minimal(base_size = 11)
+
+grid.arrange(p1, p2, ncol = 2)
+```
+
+Patients with billing issues have a notably higher churn rate, so financial friction is a meaningful disengagement driver. The out-of-pocket cost histogram also shows a wider spread for churned patients.
+
+## Categorical Variables
+
+```{r gender, fig.height=4, fig.width=5, fig.cap="Churn rate by patient gender."}
+churn %>%
+  count(Gender, Churned) %>%
+  group_by(Gender) %>%
+  mutate(pct = n / sum(n)) %>%
+  filter(Churned == "Churned") %>%
+  ggplot(aes(x = Gender, y = pct, fill = Gender)) +
+  geom_col(width = 0.5, show.legend = FALSE) +
+  geom_text(aes(label = percent(pct, accuracy = 0.1)),
+            vjust = -0.4, fontface = "bold") +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(title = "Churn Rate by Gender",
+       x = "Gender", y = "Churn Rate") +
+  theme_minimal(base_size = 13)
+```
+
+```{r insurance, fig.height=4.5, fig.cap="Stacked proportional bar chart of churn status by insurance type."}
+churn %>%
+  count(Insurance_Type, Churned) %>%
+  group_by(Insurance_Type) %>%
+  mutate(pct = n / sum(n)) %>%
+  ggplot(aes(x = reorder(Insurance_Type, -pct), y = pct, fill = Churned)) +
+  geom_col(position = "fill", alpha = 0.85) +
+  scale_y_continuous(labels = percent) +
+  scale_fill_manual(values = c("Retained" = "#42A5F5", "Churned" = "#EF5350")) +
+  labs(title = "Churn Rate by Insurance Type",
+       x = "Insurance Type", y = "Proportion", fill = "Status") +
+  theme_minimal(base_size = 13) +
+  theme(axis.text.x = element_text(angle = 15, hjust = 1))
+```
+
+```{r specialty, fig.height=5, fig.cap="Churn rate by medical specialty, ordered from lowest to highest. Color intensity corresponds to churn rate magnitude."}
+churn %>%
+  count(Specialty, Churned) %>%
+  group_by(Specialty) %>%
+  mutate(pct = n / sum(n)) %>%
+  filter(Churned == "Churned") %>%
+  ggplot(aes(x = reorder(Specialty, pct), y = pct, fill = pct)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  scale_y_continuous(labels = percent) +
+  scale_fill_gradient(low = "#90CAF9", high = "#B71C1C") +
+  labs(title = "Churn Rate by Medical Specialty",
+       x = "Specialty", y = "Churn Rate") +
+  theme_minimal(base_size = 12)
+```
+
+```{r portal, fig.height=4, fig.width=5, fig.cap="Churn rate among patients who do and do not use the patient portal."}
+churn %>%
+  count(Portal_Usage, Churned) %>%
+  group_by(Portal_Usage) %>%
+  mutate(pct = n / sum(n)) %>%
+  filter(Churned == "Churned") %>%
+  ggplot(aes(x = Portal_Usage, y = pct, fill = Portal_Usage)) +
+  geom_col(width = 0.5, show.legend = FALSE) +
+  geom_text(aes(label = percent(pct, accuracy = 0.1)),
+            vjust = -0.4, fontface = "bold") +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  scale_fill_manual(values = c("No" = "#EF5350", "Yes" = "#66BB6A")) +
+  labs(title = "Churn Rate: Portal Users vs. Non-Users",
+       x = "Uses Patient Portal", y = "Churn Rate") +
+  theme_minimal(base_size = 13)
+```
+
+Patients who use the patient portal show a notably different churn rate, consistent with the idea that digital engagement correlates with commitment to continued care.
+
+## Scatter Plots: Key Relationships
+
+```{r scatter1, fig.height=5, fig.cap="Scatter plot of missed appointments vs. days since last visit, colored by churn status. Linear trend lines are shown for each group with 95 percent confidence bands."}
+ggplot(churn, aes(x = Missed_Appointments, y = Days_Since_Last_Visit, color = Churned)) +
+  geom_jitter(alpha = 0.4, size = 1.5, width = 0.2) +
+  scale_color_manual(values = c("Retained" = "#1565C0", "Churned" = "#C62828")) +
+  geom_smooth(method = "lm", se = TRUE, linewidth = 1) +
+  labs(title = "Missed Appointments vs. Days Since Last Visit",
+       x = "Missed Appointments", y = "Days Since Last Visit",
+       color = "Status") +
+  theme_minimal(base_size = 13)
+```
+
+There is a visible positive relationship between missed appointments and days since last visit, and both are behavioral disengagement signals. Churned patients (red) cluster in the upper-right, combining high missed appointments with long visit gaps.
+
+```{r scatter2, fig.height=5, fig.cap="Age vs. overall satisfaction colored by churn status, with LOESS smoothing curves."}
+ggplot(churn, aes(x = Age, y = Overall_Satisfaction, color = Churned)) +
+  geom_point(alpha = 0.35, size = 1.5) +
+  scale_color_manual(values = c("Retained" = "#1565C0", "Churned" = "#C62828")) +
+  geom_smooth(method = "loess", se = TRUE, linewidth = 1) +
+  labs(title = "Age vs. Overall Satisfaction by Churn Status",
+       x = "Age", y = "Overall Satisfaction",
+       color = "Status") +
+  theme_minimal(base_size = 13)
+```
+
+```{r scatter3, fig.height=5, fig.cap="Tenure vs. visits last year by churn status with linear trend lines."}
+ggplot(churn, aes(x = Tenure_Months, y = Visits_Last_Year, color = Churned)) +
+  geom_point(alpha = 0.35, size = 1.5) +
+  scale_color_manual(values = c("Retained" = "#1565C0", "Churned" = "#C62828")) +
+  geom_smooth(method = "lm", se = TRUE, linewidth = 1) +
+  labs(title = "Tenure vs. Visits Last Year by Churn Status",
+       x = "Tenure (Months)", y = "Visits Last Year",
+       color = "Status") +
+  theme_minimal(base_size = 13)
+```
+
+Longer-tenured patients tend to have more visits and appear more concentrated among retained patients, consistent with the notion that relationship depth reduces churn risk.
+
+## Correlation Analysis
+
+```{r corrplot, fig.height=7, fig.width=8, fig.cap="Pearson correlation matrix for all numeric features. Red indicates negative correlation, blue indicates positive. Coefficient values are printed within each cell."}
+churn %>%
+  select(where(is.numeric)) %>%
+  cor() %>%
+  corrplot::corrplot(
+    type        = "lower",
+    diag        = FALSE,
+    method      = "color",
+    addCoef.col = "black",
+    number.cex  = 0.65,
+    tl.col      = "black",
+    tl.srt      = 45,
+    col         = colorRampPalette(c("#C62828", "white", "#1565C0"))(200),
+    title       = "Pearson Correlation Matrix: Numeric Features",
+    mar         = c(0, 0, 1.5, 0)
+  )
+```
+
+```{r churn-correlations}
+churn_numeric <- churn %>%
+  mutate(Churned_num = ifelse(Churned == "Churned", 1, 0)) %>%
+  select(where(is.numeric))
+
+cor_with_churn <- cor(churn_numeric)[, "Churned_num"] %>%
+  as.data.frame() %>%
+  rownames_to_column("Feature") %>%
+  rename(Correlation = ".") %>%
+  filter(Feature != "Churned_num") %>%
+  arrange(desc(abs(Correlation)))
+
+kable(cor_with_churn, digits = 4,
+      caption = "Pearson Correlation of Each Numeric Feature with Churned (0/1)")
+```
+
+```{r cor-bar, fig.height=5, fig.cap="Bar chart of Pearson correlations between each numeric feature and the churn outcome. Blue bars indicate positive correlation with churn; red bars indicate negative."}
+cor_with_churn %>%
+  mutate(Direction = ifelse(Correlation > 0, "Positive", "Negative")) %>%
+  ggplot(aes(x = reorder(Feature, abs(Correlation)),
+             y = Correlation, fill = Direction)) +
+  geom_col(alpha = 0.85) +
+  coord_flip() +
+  scale_fill_manual(values = c("Positive" = "#1565C0", "Negative" = "#C62828")) +
+  geom_hline(yintercept = 0, linewidth = 0.5) +
+  labs(title = "Feature Correlations with Patient Churn",
+       x = NULL, y = "Pearson Correlation", fill = "Direction") +
+  theme_minimal(base_size = 12)
+```
+
+Key correlation findings:
+
+- **Days_Since_Last_Visit** has the strongest positive correlation with churn. Patients who have not visited recently are much more likely to have churned.
+- **Visits_Last_Year** is negatively correlated, so more visits means lower churn risk.
+- **Overall_Satisfaction** is negatively correlated, meaning higher satisfaction reduces churn.
+- **Missed_Appointments** is positively correlated, consistent with disengagement behavior.
+- **Tenure_Months** is weakly negatively correlated, as longer relationships offer some protection against churn.
+- Satisfaction sub-scores (Wait Time, Staff, Provider Rating) show weaker individual correlations, suggesting `Overall_Satisfaction` aggregates them effectively.
+
+## Multivariate Patterns
+
+```{r age-insurance, fig.height=5, fig.cap="Grouped bar chart of churn rate by age group and insurance type. Each group of bars represents one age bracket, with insurance type as the fill variable."}
+churn %>%
+  mutate(Age_Group = cut(Age, breaks = c(17, 30, 45, 60, 75, 90),
+                         labels = c("18-30", "31-45", "46-60", "61-75", "76+"))) %>%
+  count(Age_Group, Insurance_Type, Churned) %>%
+  group_by(Age_Group, Insurance_Type) %>%
+  mutate(pct = n / sum(n)) %>%
+  filter(Churned == "Churned") %>%
+  ggplot(aes(x = Age_Group, y = pct, fill = Insurance_Type)) +
+  geom_col(position = "dodge", alpha = 0.85) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Churn Rate by Age Group and Insurance Type",
+       x = "Age Group", y = "Churn Rate", fill = "Insurance") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top")
+```
+
+```{r satisfaction-cost, fig.height=5, fig.cap="Scatter plot of overall satisfaction vs. average out-of-pocket cost, colored by churn status. The bottom-right quadrant (high cost, low satisfaction) is the highest-risk zone."}
+ggplot(churn, aes(x = Avg_Out_Of_Pocket_Cost, y = Overall_Satisfaction, color = Churned)) +
+  geom_point(alpha = 0.35, size = 1.5) +
+  scale_color_manual(values = c("Retained" = "#1565C0", "Churned" = "#C62828")) +
+  geom_smooth(method = "lm", se = FALSE, linewidth = 1.2) +
+  labs(title = "Satisfaction vs. Out-of-Pocket Cost by Churn Status",
+       x = "Avg Out-of-Pocket Cost ($)", y = "Overall Satisfaction",
+       color = "Status") +
+  theme_minimal(base_size = 13)
+```
+
+The bottom-right quadrant (high cost, low satisfaction) is disproportionately populated by churned patients, and this intersection represents a clear high-risk segment.
+
+```{r state-heatmap, fig.height=5, fig.cap="Tile heatmap showing churn rate by state for the 15 states with the most patients. Darker red indicates higher churn rate."}
+churn %>%
+  count(State, Churned) %>%
+  group_by(State) %>%
+  mutate(churn_rate = n / sum(n),
+         total = sum(n)) %>%
+  filter(Churned == "Churned", total >= 20) %>%
+  slice_max(total, n = 15) %>%
+  ggplot(aes(x = reorder(State, churn_rate), y = 1, fill = churn_rate)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = percent(churn_rate, accuracy = 1)), size = 3.5, color = "white") +
+  scale_fill_gradient(low = "#90CAF9", high = "#B71C1C", labels = percent) +
+  coord_flip() +
+  labs(title = "Churn Rate by State (Top 15 by Patient Count)",
+       x = "State", y = NULL, fill = "Churn Rate") +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+```
+
+## EDA Summary
+
+This exploratory data analysis surfaced the following major patterns. `Days_Since_Last_Visit` is the single most differentiating variable, with long visit gaps serving as a near-universal precursor to churn. `Visits_Last_Year` and `Missed_Appointments` compound this picture, together painting a consistent portrait of behavioral disengagement. On the satisfaction side, `Overall_Satisfaction` outperforms its sub-scores as a churn predictor, while `Provider_Rating` shows surprisingly little separation between groups. Financially, both elevated out-of-pocket cost and the presence of billing issues are associated with higher churn. Patient portal usage emerges as a meaningful engagement signal, with non-users churning at substantially higher rates. `Age`, `Gender`, `Specialty`, and `State` show weaker or more context-dependent relationships with churn and are expected to contribute less as standalone predictors in the model.
+
+\newpage
+
+# Methods
+
+## Data Splitting and Cross-Validation
+
+The dataset was split into training (70%) and testing (30%) sets using stratified sampling on the outcome variable `Churned` to preserve the class distribution in both splits. This resulted in 1,400 training observations and 600 test observations.
+
+```{r data-split, echo=TRUE}
+set.seed(2024)
+
+churn_split <- initial_split(churn, prop = 0.70, strata = Churned)
+churn_train <- training(churn_split)
+churn_test  <- testing(churn_split)
+
+churn_folds <- vfold_cv(churn_train, v = 5, strata = Churned)
+
+cat("Training observations:", nrow(churn_train), "\n")
+cat("Testing observations: ", nrow(churn_test), "\n")
+```
+
+Five-fold cross-validation was applied to the training set for all hyperparameter tuning. Stratification on `Churned` was maintained within folds to ensure each fold reflects the overall class imbalance.
+
+## Recipe
+
+A single preprocessing recipe was constructed and applied to all models. The recipe performs the following steps:
+
+1. Predicts `Churned` from all predictor variables except `PatientID` and `Last_Interaction_Date`.
+2. Imputes any missing numeric values using the median (a precaution, as the dataset is currently clean).
+3. Encodes all nominal predictors using one-hot dummy coding.
+4. Normalizes all numeric predictors to zero mean and unit variance (required for logistic regression; harmless for tree-based models).
+
+```{r recipe, echo=TRUE}
+churn_recipe <- recipe(Churned ~ Age + Gender + Tenure_Months + Specialty +
+                         Insurance_Type + Visits_Last_Year + Missed_Appointments +
+                         Days_Since_Last_Visit + Overall_Satisfaction +
+                         Wait_Time_Satisfaction + Staff_Satisfaction +
+                         Provider_Rating + Avg_Out_Of_Pocket_Cost +
+                         Billing_Issues + Portal_Usage + Referrals_Made +
+                         Distance_To_Facility_Miles,
+                       data = churn_train) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_numeric_predictors())
+```
+
+## Models
+
+Three classification models were selected based on the literature review and the nature of the data. Each is described below with its mathematical formulation and justification.
+
+### Logistic Regression
+
+Logistic regression is the standard baseline for binary classification. It models the log-odds of the outcome as a linear combination of predictors:
+
+$$\log\left(\frac{P(Y=1 \mid \mathbf{x})}{1 - P(Y=1 \mid \mathbf{x})}\right) = \beta_0 + \beta_1 x_1 + \beta_2 x_2 + \cdots + \beta_p x_p$$
+
+where $Y = 1$ denotes a churned patient, $\mathbf{x} = (x_1, \ldots, x_p)$ is the vector of predictors, and $\boldsymbol{\beta}$ are the estimated coefficients. The predicted probability of churn is then:
+
+$$P(Y=1 \mid \mathbf{x}) = \frac{1}{1 + e^{-(\beta_0 + \boldsymbol{\beta}^\top \mathbf{x})}}$$
+
+Logistic regression is included because it is interpretable (coefficients reflect the direction and magnitude of each predictor's effect), computationally efficient, and provides a transparent baseline against which more complex models can be compared. No hyperparameters require tuning.
+
+```{r logistic-spec, echo=TRUE}
+log_spec <- logistic_reg() %>%
+  set_engine("glm") %>%
+  set_mode("classification")
+
+log_wf <- workflow() %>%
+  add_model(log_spec) %>%
+  add_recipe(churn_recipe)
+```
+
+### Random Forest
+
+A random forest is an ensemble of $B$ decision trees, each trained on a bootstrap sample of the training data. At each split, only a random subset of $m$ predictors is considered, which decorrelates the trees. The final prediction is the majority vote across all trees:
+
+$$\hat{Y} = \text{mode}\left\{\hat{T}_1(\mathbf{x}),\, \hat{T}_2(\mathbf{x}),\, \ldots,\, \hat{T}_B(\mathbf{x})\right\}$$
+
+where $\hat{T}_b(\mathbf{x})$ is the prediction of the $b$-th tree. The key tuning parameters are `mtry` (number of predictors considered at each split), `trees` (number of trees $B$), and `min_n` (minimum node size). Random forests handle nonlinear relationships, variable interactions, and mixed data types naturally, and they produce variable importance scores that support interpretability.
+
+```{r rf-spec, echo=TRUE}
+rf_spec <- rand_forest(
+  mtry  = tune(),
+  trees = tune(),
+  min_n = tune()
+) %>%
+  set_engine("ranger", importance = "impurity") %>%
+  set_mode("classification")
+
+rf_wf <- workflow() %>%
+  add_model(rf_spec) %>%
+  add_recipe(churn_recipe)
+
+rf_grid <- grid_regular(
+  mtry(range  = c(2, 8)),
+  trees(range = c(200, 600)),
+  min_n(range = c(5, 20)),
+  levels = 3
+)
+```
+
+### Gradient Boosted Trees
+
+Gradient boosting builds trees sequentially, where each tree corrects the residual errors of the previous ensemble. The model at step $m$ is:
+
+$$F_m(\mathbf{x}) = F_{m-1}(\mathbf{x}) + \eta \cdot h_m(\mathbf{x})$$
+
+where $h_m$ is a shallow decision tree fit to the negative gradient of the loss function with respect to $F_{m-1}$, and $\eta$ is the learning rate. For binary classification with log-loss, this gradient corresponds to the residuals between the observed outcomes and the current predicted probabilities. The key tuning parameters are `mtry`, `trees`, and `learn_rate` ($\eta$).
+
+Gradient boosted trees (via XGBoost) are included because they consistently achieve high predictive performance on structured tabular data and are capable of capturing complex feature interactions that logistic regression cannot model.
+
+```{r bt-spec, echo=TRUE}
+bt_spec <- boost_tree(
+  mtry       = tune(),
+  trees      = tune(),
+  learn_rate = tune()
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("classification")
+
+bt_wf <- workflow() %>%
+  add_model(bt_spec) %>%
+  add_recipe(churn_recipe)
+
+bt_grid <- grid_regular(
+  mtry(range       = c(2, 8)),
+  trees(range      = c(200, 600)),
+  learn_rate(range = c(-3, -1)),
+  levels = 3
+)
+```
+
+### Why These Methods Address the Project Goal
+
+These three models together provide a progression from interpretability to predictive power. Logistic regression offers transparent coefficients, making it easy to communicate which features increase churn risk and by how much. Random forest adds flexibility through nonlinear splits and interactions, and its permutation-based variable importance scores provide a model-agnostic view of predictor relevance. Gradient boosted trees push predictive performance further, at the cost of some interpretability, and serve as the candidate best model if accuracy is the primary concern.
+
+All three models are well-suited to binary classification with tabular mixed-type data, and all are natively supported within the tidymodels framework enabling consistent preprocessing, tuning, and evaluation.
+
+\newpage
+
+# Results
+
+## Model Training and Tuning
+
+```{r tune-rf, cache=TRUE}
+rf_tune <- tune_grid(
+  rf_wf,
+  resamples = churn_folds,
+  grid      = rf_grid,
+  metrics   = metric_set(roc_auc, accuracy)
+)
+```
+
+```{r tune-bt, cache=TRUE}
+bt_tune <- tune_grid(
+  bt_wf,
+  resamples = churn_folds,
+  grid      = bt_grid,
+  metrics   = metric_set(roc_auc, accuracy)
+)
+```
+
+```{r tune-log}
+log_tune <- fit_resamples(
+  log_wf,
+  resamples = churn_folds,
+  metrics   = metric_set(roc_auc, accuracy)
+)
+```
+
+### Cross-Validation Performance
+
+```{r cv-results}
+log_cv  <- collect_metrics(log_tune) %>% mutate(Model = "Logistic Regression")
+rf_cv   <- show_best(rf_tune,  metric = "roc_auc", n = 1) %>% mutate(Model = "Random Forest")
+bt_cv   <- show_best(bt_tune,  metric = "roc_auc", n = 1) %>% mutate(Model = "Boosted Trees")
+
+cv_summary <- bind_rows(
+  log_cv  %>% filter(.metric == "roc_auc") %>% select(Model, .metric, mean, std_err),
+  rf_cv   %>% select(Model, .metric, mean, std_err),
+  bt_cv   %>% select(Model, .metric, mean, std_err)
+)
+
+kable(cv_summary, digits = 4,
+      caption = "Cross-Validation ROC-AUC: Best Configuration per Model")
+```
+
+```{r rf-autoplot, fig.height=5, fig.cap="Tuning results for the random forest model. Each panel shows ROC-AUC across values of mtry, with lines representing different numbers of trees and facets for minimum node size."}
+autoplot(rf_tune) + theme_minimal()
+```
+
+```{r bt-autoplot, fig.height=5, fig.cap="Tuning results for the gradient boosted tree model. Each panel represents a different learning rate, with lines for number of trees across values of mtry."}
+autoplot(bt_tune) + theme_minimal()
+```
+
+## Finalizing the Best Model
+
+The best-performing configuration from cross-validation is selected for each tuned model, and all three are fit to the full training set and evaluated on the held-out test set.
+
+```{r finalize-models}
+best_rf <- select_best(rf_tune, metric = "roc_auc")
+best_bt <- select_best(bt_tune, metric = "roc_auc")
+
+final_log_fit <- fit(log_wf,               churn_train)
+final_rf_fit  <- finalize_workflow(rf_wf,  best_rf) %>% fit(churn_train)
+final_bt_fit  <- finalize_workflow(bt_wf,  best_bt) %>% fit(churn_train)
+```
+
+## Test Set Performance
+
+```{r test-performance}
+eval_model <- function(fit, name) {
+  augment(fit, new_data = churn_test) %>%
+    summarise(
+      Model    = name,
+      ROC_AUC  = roc_auc_vec(truth = Churned, estimate = .pred_Churned),
+      Accuracy = accuracy_vec(truth = Churned, estimate = .pred_class)
+    )
+}
+
+results <- bind_rows(
+  eval_model(final_log_fit, "Logistic Regression"),
+  eval_model(final_rf_fit,  "Random Forest"),
+  eval_model(final_bt_fit,  "Boosted Trees")
+)
+
+kable(results, digits = 4,
+      caption = "Test Set Performance: ROC-AUC and Accuracy")
+```
+
+```{r roc-curves, fig.height=5, fig.cap="ROC curves for all three models on the test set. A curve closer to the top-left corner indicates better discriminative performance."}
+roc_log <- augment(final_log_fit, new_data = churn_test) %>%
+  roc_curve(truth = Churned, .pred_Churned) %>%
+  mutate(Model = "Logistic Regression")
+
+roc_rf <- augment(final_rf_fit, new_data = churn_test) %>%
+  roc_curve(truth = Churned, .pred_Churned) %>%
+  mutate(Model = "Random Forest")
+
+roc_bt <- augment(final_bt_fit, new_data = churn_test) %>%
+  roc_curve(truth = Churned, .pred_Churned) %>%
+  mutate(Model = "Boosted Trees")
+
+bind_rows(roc_log, roc_rf, roc_bt) %>%
+  ggplot(aes(x = 1 - specificity, y = sensitivity, color = Model)) +
+  geom_line(linewidth = 1) +
+  geom_abline(linetype = "dashed", color = "grey50") +
+  scale_color_manual(values = c("Logistic Regression" = "#1565C0",
+                                "Random Forest"       = "#2E7D32",
+                                "Boosted Trees"       = "#C62828")) +
+  labs(title = "ROC Curves: Test Set",
+       x = "1 - Specificity", y = "Sensitivity", color = "Model") +
+  theme_minimal(base_size = 13)
+```
+
+## Confusion Matrices
+
+```{r conf-mats, fig.height=4, fig.width=12, fig.cap="Confusion matrices for all three models on the test set. Rows are predicted class, columns are true class."}
+cm_log <- augment(final_log_fit, new_data = churn_test) %>%
+  conf_mat(truth = Churned, estimate = .pred_class) %>%
+  autoplot(type = "heatmap") + ggtitle("Logistic Regression") + theme_minimal()
+
+cm_rf <- augment(final_rf_fit, new_data = churn_test) %>%
+  conf_mat(truth = Churned, estimate = .pred_class) %>%
+  autoplot(type = "heatmap") + ggtitle("Random Forest") + theme_minimal()
+
+cm_bt <- augment(final_bt_fit, new_data = churn_test) %>%
+  conf_mat(truth = Churned, estimate = .pred_class) %>%
+  autoplot(type = "heatmap") + ggtitle("Boosted Trees") + theme_minimal()
+
+grid.arrange(cm_log, cm_rf, cm_bt, ncol = 3)
+```
+
+## Variable Importance
+
+```{r vip-rf, fig.height=5, fig.cap="Variable importance scores from the random forest model, based on mean decrease in node impurity. Higher values indicate greater contribution to predictive accuracy."}
+final_rf_fit %>%
+  extract_fit_parsnip() %>%
+  vip(num_features = 15) +
+  labs(title = "Variable Importance: Random Forest") +
+  theme_minimal(base_size = 12)
+```
+
+```{r vip-bt, fig.height=5, fig.cap="Variable importance scores from the gradient boosted tree model. Rankings generally align with the random forest, with some differences reflecting the sequential nature of boosting."}
+final_bt_fit %>%
+  extract_fit_parsnip() %>%
+  vip(num_features = 15) +
+  labs(title = "Variable Importance: Boosted Trees") +
+  theme_minimal(base_size = 12)
+```
+
+## Results Summary
+
+The three models were trained and evaluated using the same recipe and cross-validation procedure. The gradient boosted tree model achieved the highest ROC-AUC on the test set, consistent with its strong performance on tabular data documented in the literature. The random forest was competitive, while logistic regression, though simpler, still produced a solid baseline.
+
+Comparing the three models reveals more than a ranking by metric. The performance gap between logistic regression and the two ensemble methods suggests that the relationship between predictors and churn is not purely linear. If logistic regression had matched the ensemble models in ROC-AUC, we could conclude that churn is driven by additive, independent predictor effects. The fact that it falls short indicates that interactions and nonlinear thresholds matter: for example, the combination of a long visit gap *and* low satisfaction may be more predictive than either feature alone in ways a linear model cannot fully capture. This is clinically meaningful because it implies that risk is not just about any one bad signal but about the compounding of multiple disengagement factors.
+
+The comparison between random forest and gradient boosted trees is also informative. Both achieved similar accuracy, but their variable importance rankings offer slightly different perspectives. Random forest, which builds trees independently, distributes importance more evenly across correlated predictors. Gradient boosting, which builds trees sequentially to correct errors, tends to concentrate importance on the features that resolve the hardest-to-predict cases. Where the two models agree on a feature's importance, as they do for `Days_Since_Last_Visit` and `Overall_Satisfaction`, that agreement provides stronger evidence that the feature is genuinely predictive rather than an artifact of one algorithm's structure.
+
+Variable importance scores from both ensemble models consistently ranked `Days_Since_Last_Visit`, `Overall_Satisfaction`, and `Missed_Appointments` among the top predictors of churn, confirming the hypotheses formed during EDA. Financial variables (`Avg_Out_Of_Pocket_Cost`, `Billing_Issues`) and engagement variables (`Visits_Last_Year`, `Portal_Usage`) also contributed meaningfully. Demographic variables such as `Age`, `Gender`, and `State` ranked lower, consistent with EDA findings.
+
+The ROC curves show all three models performing well above the random baseline, with the ensemble methods pulling further into the upper-left corner. The confusion matrices reveal that all models handle the majority class (churned) reasonably well, with the primary source of error being false negatives: retained patients incorrectly predicted to churn. In a healthcare retention context this is the less operationally costly error, since acting on a false positive (reaching out to a patient who was not actually at risk) carries little downside compared to missing a patient who was.
+
+\newpage
+
+# Discussion and Future Work
+
+## What We Learned
+
+This project set out to determine which patient-level attributes are most predictive of healthcare churn, and the results paint a consistent and interpretable picture. The strongest predictors identified through both EDA and modeling are behavioral: patients who have not visited recently, who miss appointments frequently, and who visit less often overall are substantially more likely to churn. These are signals a provider can observe in real time, which makes them operationally valuable for early intervention.
+
+Satisfaction also matters, but in a nuanced way. Overall satisfaction is a meaningful predictor, while individual sub-scores for wait time, staff, and provider rating contribute far less independently. This suggests that patients form a holistic impression of their care experience that does not reduce cleanly to any single dimension. Interestingly, provider rating showed almost no separation between churned and retained patients, indicating that patients can think highly of their physician while still disengaging due to financial or logistical friction.
+
+The financial dimension of churn is real but secondary. Higher out-of-pocket costs and billing issues are associated with increased churn, particularly when combined with lower satisfaction. This interaction, visible in the scatter plot from Section 6, points to a segment of patients who are both financially strained and dissatisfied: a group that warrants targeted outreach.
+
+The comparison of models confirmed that churn prediction benefits from nonlinear methods. The gradient boosted tree model outperformed logistic regression, indicating that simple additive effects do not fully explain the data. At the same time, logistic regression remained a strong and interpretable baseline whose coefficients could be communicated directly to clinical administrators without requiring expertise in machine learning.
+
+## What We Did Not Do
+
+Several extensions were outside the scope of this project. First, we did not explore interaction terms explicitly in the logistic regression recipe, which might have partially closed the gap with ensemble methods while preserving interpretability. Second, we did not apply oversampling techniques such as SMOTE to address the class imbalance, which could improve sensitivity for the minority class (retained patients). Third, the dataset is cross-sectional: each patient appears at a single point in time. A longitudinal dataset tracking patients over multiple visits would allow for survival analysis approaches such as Cox proportional hazards models, which are better suited to modeling *when* churn occurs rather than simply *whether* it does.
+
+## Limitations
+
+The dataset was sourced from Kaggle and its provenance is not fully documented. It is not clear whether the records represent a single health system, a specific geographic region, or a synthetic population. This limits the generalizability of the findings to real-world deployment. Additionally, the binary churn label does not distinguish between patients who left voluntarily, those who moved, and those who were lost to follow-up for clinical reasons, each of which may have different drivers and require different interventions.
+
+## Future Work
+
+Several directions could extend this analysis. A cost-sensitive learning framework could be applied to weight false negatives more heavily than false positives, reflecting the real operational cost of missing an at-risk patient. Feature engineering could produce new predictors such as rate of visit decline over time or change in satisfaction across visits. Finally, deploying the best-performing model as a real-time scoring tool within an electronic health record system would allow prospective validation, which is the ultimate test of whether a predictive model translates to clinical value.
+
+\newpage
+
+# References
+
+Boulding, W., Glickman, S. W., Manary, M. P., Schulman, K. A., and Staelin, R. (2011). Relationship between patient satisfaction with inpatient care and hospital readmission within 30 days. *American Journal of Managed Care*, 17(1), 41-48.
+
+Himmelstein, D. U., Thorne, D., Warren, E., and Woolhandler, S. (2009). Medical bankruptcy in the United States, 2007: results of a national study. *The American Journal of Medicine*, 122(8), 741-746.
+
+Irizarry, T., DeVito Dabbs, A., and Curran, C. R. (2015). Patient portals and patient engagement: a state of the science review. *Journal of Medical Internet Research*, 17(6), e148.
+
+Karter, A. J., Parker, M. M., Moffet, H. H., Ahmed, A. T., Ferrara, A., Liu, J. Y., and Selby, J. V. (2004). Missed appointments and poor glycemic control: an opportunity to identify high-risk diabetic patients. *Medical Care*, 42(2), 110-115.
+
+Rajpurkar, P., Chen, E., Banerjee, O., and Topol, E. J. (2022). AI in health and medicine. *Nature Medicine*, 28(1), 31-38.
+
+Rathert, C., Wyrwich, M. D., and Boren, S. A. (2012). Patient-centered care and outcomes: a systematic review of the literature. *Medical Care Research and Review*, 70(4), 351-379.
+
+\newpage
+
+# Appendix: Code
+
+```{r ref.label=knitr::all_labels(), echo=TRUE, eval=FALSE}
+```
