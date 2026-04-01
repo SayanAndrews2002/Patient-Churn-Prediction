@@ -1,1 +1,1 @@
-Built and compared classification models to predict patient disengagement from healthcare providers using behavioral, satisfaction, and financial data.
+A full predictive modeling pipeline in R analyzing patient churn across behavioral, satisfaction, and financial predictors, including EDA, model tuning, and a written report following academic statistical methods conventions.
